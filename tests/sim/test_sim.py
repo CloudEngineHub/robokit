@@ -5,9 +5,12 @@ import numpy as np
 import pytest
 import warp as wp
 
+from robokit.xform.numpy.rotation_conversions import quaternion_to_matrix
+
 
 mujoco = pytest.importorskip("mujoco")
-MjWarpSim = pytest.importorskip("robokit.sim.mjwarp").MjWarpSim
+mjwarp = pytest.importorskip("robokit.sim.mjwarp")
+MjWarpSim, _QUAT_FRAMES = mjwarp.MjWarpSim, mjwarp._QUAT_FRAMES
 
 XML = """
 <mujoco>
@@ -149,7 +152,12 @@ class TestSim:
         def check(scene: list):
             for w, i in enumerate(scene):
                 np.testing.assert_allclose(sim.data.geom_xpos.numpy()[w], cpu[i][0], atol=1e-6)
-                np.testing.assert_allclose(sim.data.geom_xmat.numpy()[w], cpu[i][1], atol=1e-6)
+                rot = (
+                    quaternion_to_matrix(sim.data.geom_xquat.numpy()[w])
+                    if _QUAT_FRAMES
+                    else sim.data.geom_xmat.numpy()[w]
+                )
+                np.testing.assert_allclose(rot, cpu[i][1], atol=1e-6)
 
         check([0, 1])
         for f in ("body_pos", "body_quat", "geom_pos", "geom_quat"):  # the worlds swap scenes' rows
@@ -162,6 +170,25 @@ class TestSim:
             sim.step()
         z = sim.data.qpos.numpy()[:, 2]  # world 0's ball rests on the box (top at 0.2), world 1's on the floor
         assert z == pytest.approx([0.25, 0.05], abs=0.01)
+
+    @pytest.mark.torch
+    def test_torch_rotation_matrices(self):
+        """`data.torch`'s `xmat`, `ximat`, `geom_xmat` and `site_xmat` are MuJoCo's, also where MuJoCo Warp keeps only quaternions: a free body at a random orientation and a rotated child, each with a rotated geom, site and inertia."""
+        model = mujoco.MjModel.from_xml_string(
+            '<mujoco><worldbody><body><freejoint/><geom type="box" size="0.1 0.2 0.3" quat="0.7 -0.2 0.1 0.6"/>'
+            '<site quat="0.6 0.3 -0.5 0.2"/><body pos="0.1 0 0.2" quat="0.9 0.1 -0.3 0.2">'
+            '<inertial pos="0.1 0 0" quat="0.8 0.2 0.4 -0.1" mass="1" diaginertia="0.1 0.2 0.3"/>'
+            '<geom size="0.05" quat="0.5 0.5 -0.1 0.7"/><site quat="0.3 -0.8 0.4 0.1"/></body></body></worldbody></mujoco>'
+        )
+        data = mujoco.MjData(model)
+        q_wxyz = np.random.default_rng(0).normal(size=4)
+        data.qpos[3:7] = q_wxyz / np.linalg.norm(q_wxyz)
+        mujoco.mj_kinematics(model, data)
+        sim = MjWarpSim(model, 1, data, device="cpu")
+        sim.kinematics()
+        for field in ("xmat", "ximat", "geom_xmat", "site_xmat"):
+            expected = getattr(data, field).reshape(-1, 3, 3)
+            np.testing.assert_allclose(getattr(sim.data.torch, field).numpy()[0], expected, atol=1e-6, err_msg=field)
 
     def test_resized(self):
         """`resized` keeps the start, substeps, sizes and device, and splits the worlds evenly over several scenes."""
@@ -207,3 +234,4 @@ class TestNewtonSim:
                 np.testing.assert_allclose(sim.data.substep_sensordata.numpy()[k, 1], data.sensordata, atol=1e-4)
             np.testing.assert_allclose(sim.data.qpos.numpy()[1], data.qpos, atol=1e-4)
             np.testing.assert_allclose(sim.data.xpos.numpy()[1], data.xpos, atol=1e-4)
+            np.testing.assert_allclose(sim.data.xquat.numpy()[1], data.xquat, atol=1e-4)  # wxyz
